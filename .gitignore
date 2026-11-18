@@ -1,0 +1,16 @@
+# Credentials - .env holds live SP-API refresh tokens and a database password.
+.env
+.env.*
+!.env.example
+
+# Runtime artefacts
+logs/
+.venv/
+*.lock
+!uv.lock
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/

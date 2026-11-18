@@ -1,0 +1,30 @@
+# `uv sync` builds .venv/ from uv.lock; the scripts in scripts/ run the job with `uv run`.
+[project]
+name = "amazon-sales-traffic"
+version = "1.0.0"
+description = "Amazon SP-API Sales & Traffic Business Reports -> MySQL (multi-marketplace cron job)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31,<3",
+    "PyMySQL>=1.1.0,<2",
+]
+
+[project.scripts]
+amazon-sales-traffic = "amazon_sales_traffic.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "mysql: needs a real MySQL database (AST_TEST_DB_* settings); skipped otherwise",
+]
