@@ -12,8 +12,8 @@ stored automatically.
 | Marketplaces | every marketplace the configured refresh tokens are authorised for |
 | Brand | `brandname` from the SP-API Catalog Items API (reused from stored rows) |
 | Tables | **one**: `amazon_sales_traffic` - nothing else is created in the database |
-| History | up to two years back (Amazon's limit), then a daily incremental sync |
-| Writes | upsert only - never `DELETE`, `TRUNCATE` or `DROP` |
+| History | up to two years back (Amazon's limit; nightly backfill, also by `--year` / dates), then a Sunday 7-day re-fetch |
+| Writes | upsert only (unique key `marketplace, Date, asin_granularity, row_key`: re-runs update, never duplicate) - never `DELETE`, `TRUNCATE` or `DROP` |
 
 ---
 
@@ -42,7 +42,7 @@ stored automatically.
 ## Architecture
 
 ```text
-cron ─▶ scripts/run_incremental_sync.sh ─▶ uv run python -m amazon_sales_traffic.cli --sync
+cron ─▶ run_weekly_sync.sh ─────────────▶ uv run python -m amazon_sales_traffic.cli --sync --days 7
           (flock, UTF-8 locale, logs/)                       │
                                                              ▼
         marketplace_service ── Sellers API: which marketplaces each token can sell in
@@ -87,8 +87,9 @@ amazon_sales_traffic/
 │   │   ├── repository.py          all queries (parameterised)
 │   │   └── connection.py          connections, transactions with deadlock retry, GET_LOCK
 │   └── utils/                     logger (live terminal panel), retry/backoff, validators
-├── scripts/                       run_*.sh, setup.sh, health_check.sh, _common.sh
-├── tests/                         119 tests (SP-API mocked; MySQL tests on a disposable DB)
+├── run_*.sh                       cron / manual entry points (weekly, historical, incremental, any)
+├── scripts/                       setup.sh, health_check.sh, _common.sh
+├── tests/                         125 tests (SP-API mocked; MySQL tests on a disposable DB)
 ├── .env.example                   every setting, documented
 ├── pyproject.toml, uv.lock
 └── logs/                          dated run logs, cron.log, lock file (git-ignored)
@@ -141,7 +142,8 @@ with status **2** naming the missing/invalid variable. Every variable is documen
 | `AMAZON_SALES_TRAFFIC_HISTORICAL_DAYS` | `--historical` depth (default and max 730) |
 | `AMAZON_SALES_TRAFFIC_ASIN_GRANULARITY` | `CHILD` (default), `SKU`, `PARENT` |
 | `AMAZON_SALES_TRAFFIC_AUTO_APPROVE_FIELDS` | auto-create columns for new numeric fields (default true) |
-| `AMAZON_SALES_TRAFFIC_BACKFILL_MINUTES` | time budget per `run_historical_sync.sh` run (default 600) |
+| `AMAZON_SALES_TRAFFIC_BACKFILL_MINUTES` | time budget per `run_historical_sync.sh` run (default 600) - shell environment / crontab, not `.env` |
+| `AMAZON_SALES_TRAFFIC_WEEKLY_DAYS` | days re-fetched by `run_weekly_sync.sh` (default 7) - shell environment / crontab, not `.env` |
 
 Names also accepted, so an existing `.env` works unchanged: `SP_API_REFRESH_TOKEN` +
 `SP_API_REGION` (amazon_fba_inventory layout), `AMAZON_SP_API_CLIENT_ID/SECRET`,
@@ -320,15 +322,29 @@ competitor ASINs without a marketplace. None is authoritative, so the brand come
 | already loaded days | **re-fetched** (Amazon revises them) unless loaded in the last 12 h (`AMAZON_SALES_TRAFFIC_FRESH_HOURS`) | **skipped** (also days Amazon had no data for) |
 | order | newest first | newest first |
 
-Common to both: `--force` requests fresh reports for everything; `--resume` skips loaded days in
-any mode; `--start-date/--end-date` choose any range (clamped to Amazon's two years and to
-yesterday). Each marketplace-day commits in one transaction, so an interrupted run leaves every
+Upsert, never duplicates: every row is written with `INSERT … ON DUPLICATE KEY UPDATE` on the
+unique key `(marketplace, Date, asin_granularity, row_key)`. Re-fetching a day - weekly sync,
+`--year`, a date range, `--force` - updates that day's rows in place and inserts only new ASINs.
+
+**Weekly (Sunday) sync:** `./run_weekly_sync.sh` = `--sync --days 7`: the 7 days ending
+yesterday (marketplace time) are fetched again and upserted, picking up Amazon's late revisions.
+The nightly backfill meanwhile loads each new day as soon as it is complete.
+
+**Year-wise / date-wise:** `--year 2025`, `--year 2024-2026` (or `2024,2025`) = whole calendar
+years; `--start-date/--end-date` = any days. Both are clamped to what Amazon keeps: on
+2026-11-19 the earliest fetchable day is 2024-11-20, so `--year 2024-2026` loads 2024-11-20 →
+yesterday and `--year 2023` finds nothing (logged). Add `--resume` (or use
+`run_historical_sync.sh`, which includes it) to skip days already loaded and save report quota;
+without it the days are re-fetched and upserted.
+
+Common to all: `--force` requests fresh reports for everything; `--resume` skips loaded days in
+any mode. Each marketplace-day commits in one transaction, so an interrupted run leaves every
 day fully loaded or untouched.
 
-Duration: about one report per minute per region once the burst of 15 is used. A daily sync
-of 3 NA + 5 EU marketplaces × 14 days is ~42 NA and ~70 EU reports: about an hour, regions in
+Duration: about one report per minute per region once the burst of 15 is used. The weekly sync
+of 3 NA + 5 EU marketplaces × 7 days is ~21 NA and ~35 EU reports: well under an hour, regions in
 parallel. The first two-year backfill is ~730 reports per marketplace - several nights; the
-nightly `run_historical_sync.sh` slices it into 10-hour runs that end before the daily sync.
+nightly `run_historical_sync.sh` slices it into 10-hour runs that end before the weekly sync.
 
 ---
 
@@ -342,6 +358,9 @@ uv run python -m amazon_sales_traffic.cli --historical               # backfill
 uv run python -m amazon_sales_traffic.cli --sync --marketplace US
 uv run python -m amazon_sales_traffic.cli --sync --marketplace US,UK,DE
 uv run python -m amazon_sales_traffic.cli --start-date 2026-01-01 --end-date 2026-11-17
+uv run python -m amazon_sales_traffic.cli --sync --days 7            # what the Sunday cron runs
+uv run python -m amazon_sales_traffic.cli --year 2025 --resume       # one year, gaps only
+uv run python -m amazon_sales_traffic.cli --historical --year 2024-2026   # = all Amazon keeps
 uv run python -m amazon_sales_traffic.cli --inspect-fields [--marketplace UK] [--start-date D]
 uv run python -m amazon_sales_traffic.cli --check-schema
 uv run python -m amazon_sales_traffic.cli --migrate                  # create/upgrade tables
@@ -403,9 +422,10 @@ process so signals reach it and its exit status is the script's.
 
 | Script | Runs |
 | --- | --- |
-| `scripts/run_incremental_sync.sh [args]` | `--sync` |
-| `scripts/run_historical_sync.sh [args]` | `--historical --resume --max-minutes $AMAZON_SALES_TRAFFIC_BACKFILL_MINUTES` |
-| `scripts/run_sales_traffic.sh <args>` | anything, e.g. `--sync --marketplace UK`, `--inspect-fields` |
+| `./run_weekly_sync.sh [args]` | `--sync --days $AMAZON_SALES_TRAFFIC_WEEKLY_DAYS` (7) - the Sunday cron |
+| `./run_incremental_sync.sh [args]` | `--sync` (`LOOKBACK_DAYS`, 14) - for a daily schedule if wanted |
+| `./run_historical_sync.sh [args]` | `--historical --resume --max-minutes $AMAZON_SALES_TRAFFIC_BACKFILL_MINUTES` |
+| `./run_sales_traffic.sh <args>` | anything, e.g. `--sync --marketplace UK`, `--inspect-fields` |
 | `scripts/health_check.sh` | `--health` (exit 1 if data is stale) |
 | `scripts/setup.sh [--print-cron\|--install-cron]` | host setup |
 
@@ -417,15 +437,18 @@ process so signals reach it and its exit status is the script's.
 
 ```cron
 # >>> amazon_sales_traffic (managed by scripts/setup.sh) >>>
-30 15 * * * /path/to/amazon_sales_traffic/scripts/run_incremental_sync.sh
-30 2 * * * /path/to/amazon_sales_traffic/scripts/run_historical_sync.sh
+30 15 * * 0 /path/to/amazon_sales_traffic/run_weekly_sync.sh
+30 2 * * * /path/to/amazon_sales_traffic/run_historical_sync.sh
 30 17 * * * /path/to/amazon_sales_traffic/scripts/health_check.sh >/dev/null || echo "amazon_sales_traffic data is stale"
 # <<< amazon_sales_traffic <<<
 ```
 
-* **15:30 IST daily sync** - after Amazon's US day closes (13:30 IST = midnight Pacific).
-* **02:30 IST nightly backfill slice** (≤ 10 h, finishes before the sync); once history is
-  complete it finds nothing to do in seconds.
+* **Sunday 15:30 IST weekly sync** - last 7 days re-fetched and upserted, after Amazon's US day
+  closes (13:30 IST = midnight Pacific).
+* **02:30 IST nightly backfill slice** (≤ 10 h): fills the two years once, then each night only
+  the newly completed day - so the table never lags more than a day between Sundays.
+* Year-wise backfill by hand: `./run_historical_sync.sh --year 2025` (or `2024-2026`).
+* Want a daily re-fetch too? Add `30 15 * * 1-6 …/run_incremental_sync.sh`.
 * The shared lock means they can never overlap; if one still runs, the other skips and logs it.
 * Marketplace-specific example: `0 16 * * * …/run_sales_traffic.sh --sync --marketplace UK,DE`.
 * Periodic schema discovery happens on every sync; for a report-free look at the mapping add
@@ -475,8 +498,8 @@ SELECT column_name, column_comment FROM information_schema.columns       -- the 
 * Re-run anything at any time - every write is an idempotent upsert.
 
 ```bash
-scripts/run_sales_traffic.sh --sync --marketplace CA --start-date 2026-11-01 --end-date 2026-11-05 --force
-scripts/run_historical_sync.sh --marketplace UK          # continue a backfill now
+./run_sales_traffic.sh --sync --marketplace CA --start-date 2026-11-01 --end-date 2026-11-05 --force
+./run_historical_sync.sh --marketplace UK          # continue a backfill now
 ```
 
 ---
@@ -507,11 +530,11 @@ production.
 1. Copy the project to the cron host (e.g. `/home/cronhander/workspace/amazon_sales_traffic`).
 2. `scripts/setup.sh` - installs uv and `.venv`, creates `.env` from the template if missing.
 3. Fill `.env`, run `scripts/setup.sh` again: `--check` must pass, tables are created.
-4. Dry run: `scripts/run_sales_traffic.sh --sync --dry-run --marketplace US`.
-5. One real day: `scripts/run_sales_traffic.sh --sync --marketplace US,UK --start-date <yesterday>`.
+4. Dry run: `./run_sales_traffic.sh --sync --dry-run --marketplace US`.
+5. One real day: `./run_sales_traffic.sh --sync --marketplace US,UK --start-date <yesterday>`.
 6. `scripts/setup.sh --install-cron`.
 7. Start the backfill now instead of waiting for the night (optional):
-   `scripts/run_historical_sync.sh`.
+   `./run_historical_sync.sh`.
 8. Narrow the database account: the job needs `SELECT, INSERT, UPDATE, CREATE, ALTER` on
    `powerbidb.amazon_sales_traffic` only. The account in `.env` today has global `ALL PRIVILEGES`
    + `SUPER`; the job never uses them (all DDL is whitelisted to its own table), but a scoped
@@ -528,8 +551,8 @@ After a `git pull`: `uv sync --frozen` (or re-run `scripts/setup.sh`).
 * Reports are limited to ~1/minute per region and shared with the other jobs on this SP-API app,
   so a full backfill takes several nights.
 * Business Reports figures for recent days keep changing for a while; days older than the
-  lookback window are not re-fetched by the daily sync (`--force` with a date range refreshes
-  any period).
+  7-day window are not re-fetched by the weekly sync (a date range or `--year` without
+  `--resume` refreshes any period; rows are upserted, never duplicated).
 * A metric Amazon stops reporting keeps its last stored value (NULL never overwrites).
 * `asin_granularity` is part of the key; switching `CHILD` → `SKU` stores SKU rows alongside, so
   filter on `asin_granularity` in queries.

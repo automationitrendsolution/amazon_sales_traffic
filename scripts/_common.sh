@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Shared runner for every scripts/run_*.sh. Each wrapper sources this file and calls
+# Shared runner for every run_*.sh in the project root. Each wrapper sources this file and calls
 #     run_job <cli arguments...>
 #
 # Cron gives a job almost nothing: no PATH to speak of, no locale, a working directory that is

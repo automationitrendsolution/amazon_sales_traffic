@@ -3,6 +3,9 @@
     uv run python -m amazon_sales_traffic.cli --check
     uv run python -m amazon_sales_traffic.cli --list-marketplaces
     uv run python -m amazon_sales_traffic.cli --sync [--marketplace US,UK,DE]
+    uv run python -m amazon_sales_traffic.cli --sync --days 7          (weekly cron)
+    uv run python -m amazon_sales_traffic.cli --year 2025 [--resume]
+    uv run python -m amazon_sales_traffic.cli --historical --year 2024-2026
     uv run python -m amazon_sales_traffic.cli --historical [--resume]
     uv run python -m amazon_sales_traffic.cli --start-date 2026-01-01 --end-date 2026-11-17
     uv run python -m amazon_sales_traffic.cli --inspect-fields [--marketplace UK]
@@ -15,6 +18,7 @@ Exit status: 0 ok · 1 a marketplace/day failed · 2 configuration error ·
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import signal
 import sys
@@ -38,7 +42,7 @@ from .services.sales_traffic_service import (EXIT_AUTH, EXIT_CONFIG, EXIT_FAILED
 from .utils import console_ui as ui
 from .utils.logger import get_logger, setup_logging
 from .utils.retry import STOP, Interrupted
-from .utils.validators import ValidationError, parse_date
+from .utils.validators import ValidationError, parse_date, parse_years
 
 log = get_logger("cli")
 
@@ -53,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--list-marketplaces", action="store_true",
                      help="every marketplace with its token / authorisation / last load")
     cmd.add_argument("--sync", action="store_true",
-                     help="incremental: the last LOOKBACK_DAYS days, re-fetched (daily cron)")
+                     help="incremental: the last LOOKBACK_DAYS (or --days) days, re-fetched "
+                          "and upserted (Sunday cron: --days 7)")
     cmd.add_argument("--historical", action="store_true",
                      help="backfill up to two years (Amazon's limit); loaded days are skipped")
     cmd.add_argument("--inspect-fields", action="store_true",
@@ -78,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--start-date", metavar="YYYY-MM-DD", help="first report day")
     ap.add_argument("--end-date", metavar="YYYY-MM-DD",
                     help="last report day (default: yesterday in each marketplace)")
+    ap.add_argument("--year", metavar="YYYY[-YYYY]",
+                    help="whole calendar year(s): 2025, 2024-2026 or 2024,2025 (clamped to "
+                         "Amazon's two years and to yesterday)")
+    ap.add_argument("--days", type=int, metavar="N",
+                    help="--sync: re-fetch the last N days instead of LOOKBACK_DAYS "
+                         "(weekly cron uses 7)")
     ap.add_argument("--dry-run", action="store_true",
                     help="fetch and parse, write nothing to the database")
     ap.add_argument("--force", action="store_true",
@@ -110,8 +121,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         start = parse_date(args.start_date, "--start-date") if args.start_date else None
         end = parse_date(args.end_date, "--end-date") if args.end_date else None
+        if args.year:
+            if start or end:
+                ap.error("--year cannot be combined with --start-date / --end-date")
+            start, end = parse_years(args.year)
     except ValidationError as exc:
         ap.error(str(exc))
+    if args.days is not None:
+        if not args.sync or start:
+            ap.error("--days goes with --sync only (not with --start-date / --year)")
+        if not 1 <= args.days <= 90:
+            ap.error("--days must be between 1 and 90")
     if start and end and end < start:
         ap.error("--end-date is before --start-date")
     if end and not start and not (args.sync or args.historical):
@@ -143,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     except S.ConfigError as exc:
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+    if args.days is not None:
+        s = dataclasses.replace(s, lookback_days=args.days)
 
     animate = not args.no_animation and bool(run_mode or args.inspect_fields)
     title = f"Amazon Sales & Traffic · {run_mode or 'inspect'}"

@@ -192,6 +192,10 @@ class SyncRunner:
             log.info("%s: end date %s moved to %s - Amazon has no complete data for later days",
                      market.code, end, latest)
             end = latest
+        if end < earliest:
+            log.warning("%s: %s → %s is older than Amazon keeps Sales & Traffic data (two years: "
+                        "earliest day %s) - nothing to fetch", market.code, start, end, earliest)
+            return earliest, end                # start > end: empty plan
         if start < earliest:
             log.warning("%s: start date %s moved to %s - Amazon cancels Sales & Traffic reports "
                         "that start more than two years back", market.code, start, earliest)

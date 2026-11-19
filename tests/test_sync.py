@@ -97,6 +97,43 @@ def test_plan_ranges(monkeypatch):
     assert end == dt.date(2026, 11, 17) and (end - start).days == 728
 
 
+def test_year_ranges_are_clamped_to_what_amazon_keeps(monkeypatch):
+    from amazon_sales_traffic.utils.validators import ValidationError, parse_years
+    assert parse_years("2025") == (dt.date(2025, 1, 1), dt.date(2025, 12, 31))
+    assert parse_years("2024-2026") == (dt.date(2024, 1, 1), dt.date(2026, 12, 31))
+    assert parse_years("2026,2024") == (dt.date(2024, 1, 1), dt.date(2026, 12, 31))
+    for bad in ("", "25", "2025-01", "abc"):
+        with pytest.raises(ValidationError):
+            parse_years(bad)
+    fixed_yesterday(monkeypatch)
+    s, us = make_settings(), M.BY_CODE["US"]
+    start, end = svc.SyncRunner(s, "range", start=dt.date(2024, 1, 1),
+                                end=dt.date(2026, 12, 31)).plan_range(us)
+    assert (start, end) == (dt.date(2024, 11, 19), dt.date(2026, 11, 17))
+    # a year entirely older than two years plans nothing
+    r = svc.SyncRunner(s, "historical", start=dt.date(2023, 1, 1), end=dt.date(2023, 12, 31))
+    r.stats["US"] = svc.MarketStats(us)
+    assert r.plan(None, us) == []
+
+
+def test_sync_days_override(monkeypatch):
+    import dataclasses
+    fixed_yesterday(monkeypatch)
+    s = dataclasses.replace(make_settings(lookback_days=14), lookback_days=7)
+    assert svc.SyncRunner(s, "sync").plan_range(M.BY_CODE["US"]) == (dt.date(2026, 11, 11),
+                                                                     dt.date(2026, 11, 17))
+
+
+def test_cli_rejects_conflicting_date_arguments():
+    from amazon_sales_traffic import cli
+    for argv in (["--year", "2025", "--start-date", "2025-01-01"], ["--days", "7"],
+                 ["--sync", "--days", "7", "--year", "2025"], ["--sync", "--days", "0"],
+                 ["--year", "20x5"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code == 2
+
+
 def test_plan_without_database_is_newest_first(monkeypatch):
     fixed_yesterday(monkeypatch)
     r = svc.SyncRunner(make_settings(lookback_days=3), "sync")
@@ -197,6 +234,26 @@ def test_historical_fills_only_gaps_and_skips_no_data_days(monkeypatch, amazon, 
     assert svc.SyncRunner(s, "sync").run() == svc.EXIT_OK and amazon.created == []
     assert svc.SyncRunner(s, "historical", force=True).run() == svc.EXIT_OK
     assert len(amazon.created) == 4
+
+
+@pytest.mark.mysql
+def test_weekly_refetch_and_year_runs_upsert_without_duplicates(monkeypatch, amazon,
+                                                                 db_settings, db):
+    fixed_yesterday(monkeypatch)
+    targets(monkeypatch, "US")
+    s = db_settings
+    s.lookback_days, s.report_reuse_hours = 7, 0       # every run really re-fetches
+    assert svc.SyncRunner(s, "sync").run() == svc.EXIT_OK
+    count = f"SELECT COUNT(*), COUNT(DISTINCT Date) FROM `{s.table}`"
+    assert query(db, count) == ((14, 7),)              # 2 ASINs x 7 days
+    # Next "Sunday": the same 7 days again, then a whole year over the same days.
+    assert svc.SyncRunner(s, "sync").run() == svc.EXIT_OK
+    r = svc.SyncRunner(s, "range", start=dt.date(2026, 11, 8), end=dt.date(2026, 12, 31))
+    assert r.run() == svc.EXIT_OK
+    assert r.stats["US"].records_inserted == 6         # only the 3 new days (8th-10th)
+    assert query(db, count) == ((20, 10),)
+    assert query(db, f"SELECT COUNT(*) FROM (SELECT 1 FROM `{s.table}` GROUP BY marketplace, "
+                     f"Date, asin_granularity, row_key HAVING COUNT(*) > 1) d") == ((0,),)
 
 
 @pytest.mark.mysql

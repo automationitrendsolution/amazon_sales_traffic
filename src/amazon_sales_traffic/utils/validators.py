@@ -40,5 +40,18 @@ def parse_date(value: str, label: str = "date") -> dt.date:
         raise ValidationError(f"{label} {value!r} is not a YYYY-MM-DD date") from None
 
 
+def parse_years(value: str, label: str = "--year") -> tuple[dt.date, dt.date]:
+    """'2025' -> 2025-01-01..2025-12-31; '2024-2026' or '2024,2025,2026' -> 2024-01-01..2026-12-31."""
+    text = (value or "").strip()
+    parts = [p.strip() for p in re.split(r"[,\-]|\.\.", text) if p.strip()]
+    if not parts or not all(re.fullmatch(r"\d{4}", p) for p in parts):
+        raise ValidationError(f"{label} {value!r} is not a year (2025), range (2024-2026) "
+                              f"or list (2024,2025)")
+    years = sorted(int(p) for p in parts)
+    if years[0] < 2000 or years[-1] > 2100:
+        raise ValidationError(f"{label} {value!r} is out of range")
+    return dt.date(years[0], 1, 1), dt.date(years[-1], 12, 31)
+
+
 def is_asin(value: object) -> bool:
     return isinstance(value, str) and bool(_ASIN_RE.fullmatch(value))

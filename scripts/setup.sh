@@ -27,7 +27,7 @@ step "dependencies (.venv from uv.lock)"
 
 step "directories and permissions"
 mkdir -p "$PROJECT_DIR/logs" && chmod 700 "$PROJECT_DIR/logs"
-chmod +x "$SCRIPT_DIR"/*.sh
+chmod +x "$SCRIPT_DIR"/*.sh "$PROJECT_DIR"/run_*.sh
 if [[ ! -f "$ENV_FILE" ]]; then
   cp "$PROJECT_DIR/.env.example" "$ENV_FILE"
   echo "created $ENV_FILE from .env.example - fill it in and run this script again"
@@ -48,12 +48,12 @@ cron_block() {
   cat <<CRON
 # >>> amazon_sales_traffic (managed by scripts/setup.sh) >>>
 # Times are host-local. Amazon's US day closes at 13:30 IST (midnight Pacific).
-# Daily incremental sync, every accessible marketplace, last LOOKBACK_DAYS days re-fetched:
-30 15 * * * $PROJECT_DIR/scripts/run_incremental_sync.sh
-# Nightly backfill slice, at most 10 h (ends before the daily sync): fills every day of the last
-# two years not yet loaded. Takes a few nights the first time, then finds nothing to do:
-30 2 * * * $PROJECT_DIR/scripts/run_historical_sync.sh
-# Health check an hour after the daily sync (exit 1 = stale data; cron mails/alerts on output):
+# Weekly sync, every Sunday: last 7 days re-fetched and upserted (insert new, update existing):
+30 15 * * 0 $PROJECT_DIR/run_weekly_sync.sh
+# Nightly backfill slice, at most 10 h: fills every day of the last two years not yet loaded
+# (including each new yesterday). Takes a few nights the first time, then only the new day:
+30 2 * * * $PROJECT_DIR/run_historical_sync.sh
+# Daily health check - the nightly backfill writes each new day (exit 1 = stale; cron alerts on output):
 30 17 * * * $PROJECT_DIR/scripts/health_check.sh >/dev/null || echo "amazon_sales_traffic data is stale"
 # <<< amazon_sales_traffic <<<
 CRON
@@ -76,4 +76,4 @@ esac
 
 step "done"
 echo "First full backfill (hours - rate limited by Amazon, safe to interrupt and rerun):"
-echo "  $PROJECT_DIR/scripts/run_historical_sync.sh"
+echo "  $PROJECT_DIR/run_historical_sync.sh"
