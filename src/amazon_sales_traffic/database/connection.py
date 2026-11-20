@@ -42,7 +42,31 @@ def revive(conn) -> None:
     try:
         conn.ping(False)
     except pymysql.MySQLError:
-        conn.connect()
+        reconnect(conn)
+
+
+def reconnect(conn) -> None:
+    """Throw away the socket and open a fresh session on the same Connection object."""
+    with contextlib.suppress(Exception):
+        conn.close()
+    conn.connect()
+
+
+# 2003 can't connect, 2006 gone away, 2013 lost connection, 2055 lost connection (SSL)
+_CONNECTION_LOST = (2003, 2006, 2013, 2055)
+
+
+def is_connection_lost(exc: BaseException) -> bool:
+    """True when the connection itself is dead (not a SQL error), so a reconnect can fix it.
+
+    After a 2013/2006 PyMySQL closes the socket and every later query on that connection
+    raises InterfaceError(0, '') instantly - that must be treated as "lost" too.
+    """
+    if isinstance(exc, pymysql.err.InterfaceError):
+        return True
+    if isinstance(exc, pymysql.err.OperationalError):
+        return bool(exc.args) and exc.args[0] in _CONNECTION_LOST
+    return False
 
 
 @contextlib.contextmanager

@@ -25,9 +25,11 @@ asking for them again. Run history goes to the dated log file.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import threading
+import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -38,7 +40,8 @@ from ..api.sp_api_client import ApiError, AuthError, QuotaExhausted, SpApiClient
 from ..config import marketplaces as M
 from ..config.settings import MAX_HISTORY_DAYS, Settings
 from ..database import repository as repo
-from ..database.connection import DatabaseError, connect, run_in_transaction
+from ..database.connection import (DatabaseError, connect, is_connection_lost, reconnect, revive,
+                                   run_in_transaction)
 from ..database.models import Mapping
 from ..parsers import normalizer as N
 from ..parsers.report_parser import ParsedReport, ReportFormatError
@@ -444,7 +447,7 @@ class SyncRunner:
                 raise ApiError(f"report {item.report_id} ended {status}")
             lane.update("downloading", target)
             parsed = api.download(report["reportDocumentId"])
-            self.load_report(conn, parsed, item, brands, lane)
+            self._load_with_reconnect(conn, parsed, item, brands, lane)
         except (Interrupted, KeyboardInterrupt):
             raise
         except AuthError as exc:
@@ -462,6 +465,33 @@ class SyncRunner:
             st.db_failures += 1
             log.exception("%s: load failed", target)
             self._day_failed(item, st, f"{type(exc).__name__}: {exc}", lane)
+
+    def _load_with_reconnect(self, conn, parsed: ParsedReport, item: WorkItem,
+                             brands: BrandResolver, lane: Lane, attempts: int = 3) -> None:
+        """Load one day; if the MySQL connection died (network blip, server restart, idle
+        timeout during a long report wait) reconnect and load the day again instead of
+        letting one dead socket fail every remaining day of the run."""
+        if conn is None:
+            self.load_report(conn, parsed, item, brands, lane)
+            return
+        target = f"{item.market.code} {item.day}"
+        for attempt in range(1, attempts + 1):
+            try:
+                revive(conn)
+                self.load_report(conn, parsed, item, brands, lane)
+                return
+            except Exception as exc:  # noqa: BLE001 - only connection loss is retried
+                if not is_connection_lost(exc) or attempt == attempts:
+                    raise
+                log.warning("%s: MySQL connection lost (%s: %s) - reconnecting, attempt %d/%d",
+                            target, type(exc).__name__, exc, attempt, attempts - 1)
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                try:
+                    reconnect(conn)
+                except Exception as rexc:  # noqa: BLE001 - server still down: try again
+                    log.warning("%s: reconnect failed: %s", target, rexc)
+                    time.sleep(min(30 * attempt, 120))
 
     # ── loading (also used by --file) ────────────────────────────────────────
     def load_report(self, conn, parsed: ParsedReport, item: WorkItem,
