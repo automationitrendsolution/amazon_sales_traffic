@@ -25,11 +25,9 @@ asking for them again. Run history goes to the dated log file.
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import json
 import threading
-import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -40,7 +38,7 @@ from ..api.sp_api_client import ApiError, AuthError, QuotaExhausted, SpApiClient
 from ..config import marketplaces as M
 from ..config.settings import MAX_HISTORY_DAYS, Settings
 from ..database import repository as repo
-from ..database.connection import (DatabaseError, connect, is_connection_lost, reconnect, revive,
+from ..database.connection import (DatabaseError, connect, is_connection_lost, reconnect,
                                    run_in_transaction)
 from ..database.models import Mapping
 from ..parsers import normalizer as N
@@ -468,30 +466,18 @@ class SyncRunner:
 
     def _load_with_reconnect(self, conn, parsed: ParsedReport, item: WorkItem,
                              brands: BrandResolver, lane: Lane, attempts: int = 3) -> None:
-        """Load one day; if the MySQL connection died (network blip, server restart, idle
-        timeout during a long report wait) reconnect and load the day again instead of
-        letting one dead socket fail every remaining day of the run."""
-        if conn is None:
-            self.load_report(conn, parsed, item, brands, lane)
-            return
-        target = f"{item.market.code} {item.day}"
+        """Load one day; if the MySQL connection dies on the way, load the day again instead
+        of failing it. load_report() opens a fresh session on every attempt."""
         for attempt in range(1, attempts + 1):
             try:
-                revive(conn)
                 self.load_report(conn, parsed, item, brands, lane)
                 return
             except Exception as exc:  # noqa: BLE001 - only connection loss is retried
                 if not is_connection_lost(exc) or attempt == attempts:
                     raise
-                log.warning("%s: MySQL connection lost (%s: %s) - reconnecting, attempt %d/%d",
-                            target, type(exc).__name__, exc, attempt, attempts - 1)
-                with contextlib.suppress(Exception):
-                    conn.rollback()
-                try:
-                    reconnect(conn)
-                except Exception as rexc:  # noqa: BLE001 - server still down: try again
-                    log.warning("%s: reconnect failed: %s", target, rexc)
-                    time.sleep(min(30 * attempt, 120))
+                log.warning("%s %s: MySQL connection lost (%s: %s) - loading the day again, "
+                            "retry %d/%d", item.market.code, item.day, type(exc).__name__, exc,
+                            attempt, attempts - 1)
 
     # ── loading (also used by --file) ────────────────────────────────────────
     def load_report(self, conn, parsed: ParsedReport, item: WorkItem,
@@ -500,6 +486,8 @@ class SyncRunner:
         st = self.stats.setdefault(code, MarketStats(item.market))
         target = f"{code} {item.day}"
         self._validate(parsed, item)
+        if conn is not None:
+            reconnect(conn)             # it sat idle while Amazon built the report
         if lane:
             lane.update("checking fields", target)
         summary = self.evolution.apply(conn, parsed, code)
@@ -654,6 +642,11 @@ class SyncRunner:
         st.errors.append(str(exc))
 
     def _backfill_brands(self, conn) -> None:
+        try:
+            reconnect(conn)             # idle since planning, possibly many hours ago
+        except (DatabaseError, Interrupted) as exc:
+            log.warning("brand backfill skipped: %s", exc)
+            return
         for code, st in self.stats.items():
             if st.days_loaded == 0:
                 continue
